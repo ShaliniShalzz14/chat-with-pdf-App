@@ -1,0 +1,267 @@
+"""
+QA Engine Module
+Implements RAG (Retrieval-Augmented Generation) for grounded Q&A
+"""
+import chromadb
+import requests
+import json
+from typing import Optional, List, Dict
+
+
+class QAEngine:
+    """
+    Question Answering Engine with RAG using Gemini API
+    Prevents hallucinations by grounding answers in document chunks
+    """
+    
+    def __init__(self, api_key: str, model: str = "gemini-1.5-flash-latest", temperature: float = 0.2):
+        """
+        Initialize QA Engine
+        Args:
+            api_key: Google Gemini API key or OpenAI API key
+            model: Model to use (gemini-1.5-flash-latest, gemini-1.5-pro, gemini-pro, gemini-1.5, etc.)
+            temperature: Lower temp (0.2) for factual answers
+        """
+        self.api_key = api_key
+        self.model = model
+        self.temperature = temperature
+        self.model_fallbacks = [
+            "gemini-1.5-flash-latest",
+            "gemini-1.5-pro",
+            "gemini-pro",
+            "gemini-1.5",
+            "gemini-1.0",
+            "text-bison-001"
+        ]
+        self.api_url = f"https://generativelanguage.googleapis.com/v1/models/{self.model}:generateContent"
+        
+        # Initialize ChromaDB for vector embeddings
+        self.chroma_client = chromadb.EphemeralClient()
+        self.collection = None
+        self.document_chunks = {}  # Store original chunks
+
+    def _update_api_url(self):
+        self.api_url = f"https://generativelanguage.googleapis.com/v1/models/{self.model}:generateContent"
+
+    def _try_fallback_model(self, error_msg: str) -> bool:
+        lower_msg = error_msg.lower() if isinstance(error_msg, str) else ""
+        if "not found" in lower_msg or "unsupported for generatecontent" in lower_msg:
+            for candidate in self.model_fallbacks:
+                if candidate == self.model:
+                    continue
+                self.model = candidate
+                self._update_api_url()
+                return True
+        return False
+
+    def load_document(self, chunks: List[dict], document_name: str = "document"):
+        """
+        Load document chunks into vector store
+        Args:
+            chunks: List of chunk dicts with 'text' and 'page' keys
+            document_name: Name/ID for this document
+        """
+        # Create new collection or replace existing
+        if self.collection:
+            self.chroma_client.delete_collection("documents")
+        
+        self.collection = self.chroma_client.create_collection("documents")
+        
+        # Store chunks and add to vector store
+        documents = []
+        metadatas = []
+        ids = []
+        
+        for i, chunk in enumerate(chunks):
+            chunk_id = f"{document_name}_chunk_{i}"
+            documents.append(chunk["text"])
+            metadatas.append({
+                "page": str(chunk["page"]),
+                "chunk_index": str(chunk.get("chunk_index", 0))
+            })
+            ids.append(chunk_id)
+            self.document_chunks[chunk_id] = chunk
+        
+        # Add to collection
+        self.collection.add(
+            documents=documents,
+            metadatas=metadatas,
+            ids=ids
+        )
+    
+    def retrieve_relevant_chunks(self, query: str, top_k: int = 3) -> List[dict]:
+        """
+        Retrieve relevant chunks for a query
+        Args:
+            query: User's question
+            top_k: Number of chunks to retrieve
+        Returns:
+            List of relevant chunks with scores
+        """
+        if not self.collection:
+            return []
+        
+        results = self.collection.query(
+            query_texts=[query],
+            n_results=top_k
+        )
+        
+        relevant_chunks = []
+        if results and results['documents']:
+            for i, doc in enumerate(results['documents'][0]):
+                metadata = results['metadatas'][0][i]
+                distance = results['distances'][0][i] if results['distances'] else 0
+                
+                relevant_chunks.append({
+                    "text": doc,
+                    "page": int(metadata["page"]),
+                    "relevance_score": 1 - distance  # Convert distance to similarity
+                })
+        
+        return relevant_chunks
+    
+    def answer_question(self, query: str, top_k: int = 3) -> Dict:
+        """
+        Answer a question based on document chunks
+        Uses RAG to prevent hallucinations
+        
+        Args:
+            query: User's question
+            top_k: Number of chunks to consider
+        
+        Returns:
+            Dict with 'answer' and 'sources' keys
+        """
+        # Retrieve relevant chunks
+        relevant_chunks = self.retrieve_relevant_chunks(query, top_k)
+        
+        if not relevant_chunks:
+            return {
+                "answer": "Not available in document",
+                "sources": []
+            }
+        
+        # Build context from chunks
+        context_text = "\n\n---\n\n".join([
+            f"[Page {chunk['page']}]\n{chunk['text']}"
+            for chunk in relevant_chunks
+        ])
+        
+        # Create prompt with strict grounding instructions
+        prompt = f"""You are a helpful assistant that answers questions strictly based on the provided document.
+
+IMPORTANT RULES:
+1. Only answer using information from the provided document context
+2. If the answer is not found in the document, respond with: "Not available in document"
+3. Always cite which page(s) the information comes from
+4. Never make up or infer information not explicitly stated
+5. Be concise and accurate
+6. Format your response as JSON with: {{"answer": "...", "pages": [...]}} 
+
+DOCUMENT CONTEXT:
+{context_text}
+
+USER QUESTION: {query}
+
+Remember: Only use information from the document. If not found, respond with "Not available in document"."""
+
+        try:
+            # Make API request
+            headers = {
+                "Content-Type": "application/json"
+            }
+            
+            payload = {
+                "contents": [
+                    {
+                        "parts": [
+                            {
+                                "text": prompt
+                            }
+                        ]
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": self.temperature,
+                    "maxOutputTokens": 500
+                }
+            }
+            
+            response = requests.post(
+                f"{self.api_url}?key={self.api_key}",
+                headers=headers,
+                json=payload
+            )
+            
+            if response.status_code != 200:
+                error_data = response.json()
+                error_msg = error_data.get('error', {}).get('message', str(response.text))
+
+                # Try fallback model once for model name errors
+                if self._try_fallback_model(error_msg):
+                    response = requests.post(
+                        f"{self.api_url}?key={self.api_key}",
+                        headers=headers,
+                        json=payload
+                    )
+                    if response.status_code == 200:
+                        response_data = response.json()
+                    else:
+                        fallback_error = response.json().get('error', {}).get('message', str(response.text))
+                        return {
+                            "answer": f"Error processing question: {fallback_error}",
+                            "sources": []
+                        }
+                else:
+                    return {
+                        "answer": f"Error processing question: {error_msg}",
+                        "sources": []
+                    }
+            else:
+                response_data = response.json()
+            response_text = response_data.get('candidates', [{}])[0].get('content', {}).get('parts', [{}])[0].get('text', '')
+            
+            # Parse JSON response
+            try:
+                response_json = json.loads(response_text)
+                answer = response_json.get("answer", response_text)
+                pages = response_json.get("pages", [])
+            except json.JSONDecodeError:
+                # Fallback if JSON parsing fails
+                answer = response_text
+                pages = list(set(chunk["page"] for chunk in relevant_chunks))
+            
+            # Check if answer indicates "not available"
+            if "not available in document" in answer.lower():
+                return {
+                    "answer": "Not available in document",
+                    "sources": []
+                }
+            
+            # Format sources
+            sources = []
+            for chunk in relevant_chunks:
+                if chunk["page"] in pages or not pages:
+                    sources.append({
+                        "text": chunk["text"][:200] + "..." if len(chunk["text"]) > 200 else chunk["text"],
+                        "page": chunk["page"],
+                        "relevance": round(chunk["relevance_score"], 2)
+                    })
+            
+            return {
+                "answer": answer,
+                "sources": sources
+            }
+        
+        except Exception as e:
+            return {
+                "answer": f"Error processing question: {str(e)}",
+                "sources": []
+            }
+    
+    def clear_document(self):
+        """Clear loaded document"""
+        if self.collection:
+            self.chroma_client.delete_collection("documents")
+            self.collection = None
+            self.document_chunks = {}
